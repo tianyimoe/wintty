@@ -1,17 +1,55 @@
-# 在 GitHub 托管的 Windows runner 上编译 Wintty，并把可执行文件打包成 zip 上传为 Actions 产物。
+# 在 GitHub 托管的 Windows runner 上编译 Wintty，清理冗余符号/重复 DLL/无关语言目录，
+# 并用 7-Zip 压缩上传为 Actions 产物（archive: false，避免双重 zip 套壳）。
 #
-# 用法：Actions → build-wintty → Run workflow（可选择分支），跑完后在运行页面的
-# Artifacts 里下载 wintty-win-x64.zip，解压后运行 Wintty.exe。
+# 用法：Actions → build-wintty → Run workflow（可按需调整参数），跑完后在运行页面的
+# Artifacts 里下载 wintty-win-x64.7z（体积最小）或 wintty-win-x64.zip，解压后运行 Wintty.exe。
 #
-# 构建链与 README 的 "Build from source" 相同，只是把 just 配方拆成了三条命令：
-#   1. zig build        → zig-out/lib/ghostty.dll、ghostty-static.lib 和 share/ 资源树
-#   2. dotnet publish   → 原生 Wintty.exe（Ghostty.csproj 里 PublishAot=true）
-#   3. 压缩 publish/    → wintty-win-x64.zip
+# 注意：默认参数保持 zig build 命令与之前一致（ReleaseFast + baseline + sentry），以复用 Zig 缓存。
+#       不修改 Ghostty.csproj，以保持与上游 deblasis/wintty 零冲突并通过 ErrorIfResourcesNotInPublish 检查。
 
 name: build-wintty
 
 on:
   workflow_dispatch:
+    inputs:
+      zig_optimize:
+        description: 'libghostty Zig 优化模式（ReleaseSmall 更小，ReleaseFast 更快且命中默认缓存）'
+        type: choice
+        default: 'ReleaseFast'
+        options:
+          - ReleaseFast
+          - ReleaseSmall
+      aot_optimize:
+        description: 'NativeAOT 优化偏好（Size 缩小 Wintty.exe，Speed 保持默认）'
+        type: choice
+        default: 'Size'
+        options:
+          - Size
+          - Speed
+      ship_dxc:
+        description: '包含 dxcompiler.dll（运行时编译自定义 GLSL shader；不用可取消勾选以大幅减小体积）'
+        type: boolean
+        default: true
+      enable_sentry:
+        description: '启用 libghostty 内置 Sentry 本地崩溃报告（取消勾选可略减体积）'
+        type: boolean
+        default: true
+      keep_all_locales:
+        description: '保留全部 WinAppSDK/WinUI 语言目录（关闭时仅保留 en-US/en-GB/zh-CN/zh-Hans/zh-TW/zh-Hant/zh-HK）'
+        type: boolean
+        default: false
+      package_format:
+        description: '打包格式（7z 为 LZMA2+BCJ2 固实压缩，体积最小；zip 兼容系统自带解压）'
+        type: choice
+        default: 'both'
+        options:
+          - both
+          - 7z
+          - zip
+      upload_symbols:
+        description: '额外单独上传 *.pdb 调试符号包（用于分析崩溃 dump）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -40,25 +78,378 @@ jobs:
         run: dotnet restore windows/Ghostty.sln -p:Platform=x64 -p:RestoreLockedMode=true
 
       # -Dcpu=baseline：产物不继承 runner 的 CPU 指令集，否则可能带上 AVX-512，在旧机器上崩溃。
-      - name: Build libghostty (ReleaseFast)
-        run: zig build -Dapp-runtime=none -Doptimize=ReleaseFast -Dcpu=baseline
+      - name: Build libghostty
+        shell: pwsh
+        env:
+          ZIG_OPTIMIZE: ${{ inputs.zig_optimize }}
+          ENABLE_SENTRY: ${{ inputs.enable_sentry }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $opt = if ([string]::IsNullOrWhiteSpace($env:ZIG_OPTIMIZE)) { 'ReleaseFast' } else { $env:ZIG_OPTIMIZE }
+          $zigArgs = @('build', '-Dapp-runtime=none', "-Doptimize=$opt", '-Dcpu=baseline')
+          if ($env:ENABLE_SENTRY -eq 'false') {
+            $zigArgs += '-Dsentry=false'
+          }
+          Write-Host "Running: zig $($zigArgs -join ' ')"
+          & zig @zigArgs
+          if ($LASTEXITCODE -ne 0) { throw "zig build failed with exit code $LASTEXITCODE" }
 
       - name: Publish Wintty (NativeAOT)
-        run: dotnet publish windows/Ghostty/Ghostty.csproj -c Release -r win-x64 -p:Platform=x64 --no-restore -o publish
-
-      - name: Package
         shell: pwsh
+        env:
+          AOT_OPTIMIZE: ${{ inputs.aot_optimize }}
         run: |
-          $exe = Join-Path $PWD 'publish/Wintty.exe'
-          if (-not (Test-Path -LiteralPath $exe)) { throw 'publish/Wintty.exe not found' }
-          "Wintty.exe: $((Get-Item -LiteralPath $exe).Length) bytes"
-          Compress-Archive -Path 'publish/*' -DestinationPath 'wintty-win-x64.zip'
-          "wintty-win-x64.zip: $((Get-Item -LiteralPath 'wintty-win-x64.zip').Length) bytes"
+          $ErrorActionPreference = 'Stop'
+          $pubArgs = @(
+            'publish', 'windows/Ghostty/Ghostty.csproj',
+            '-c', 'Release',
+            '-r', 'win-x64',
+            '-p:Platform=x64',
+            '--no-restore',
+            '-o', 'publish'
+          )
+          if ($env:AOT_OPTIMIZE -ne 'Speed') {
+            $pubArgs += '-p:OptimizationPreference=Size'
+          }
+          Write-Host "Running: dotnet $($pubArgs -join ' ')"
+          & dotnet @pubArgs
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 
-      - name: Upload artifact
+      - name: Trim, smoke-test, and package
+        shell: pwsh
+        env:
+          SHIP_DXC: ${{ inputs.ship_dxc }}
+          KEEP_ALL_LOCALES: ${{ inputs.keep_all_locales }}
+          PACKAGE_FORMAT: ${{ inputs.package_format }}
+          UPLOAD_SYMBOLS: ${{ inputs.upload_symbols }}
+          ZIG_OPTIMIZE: ${{ inputs.zig_optimize }}
+          AOT_OPTIMIZE: ${{ inputs.aot_optimize }}
+          ENABLE_SENTRY: ${{ inputs.enable_sentry }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pubDir = (Resolve-Path 'publish').Path
+          $exe = Join-Path $pubDir 'Wintty.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { throw 'publish/Wintty.exe not found' }
+
+          $peCode = @'
+          using System;
+          using System.Collections.Generic;
+          using System.IO;
+          using System.Text;
+
+          public static class PeImportInspector {
+              public static string[] GetImports(string path) {
+                  var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                  var b = File.ReadAllBytes(path);
+                  int pe = BitConverter.ToInt32(b, 0x3C);
+                  ushort nsec = BitConverter.ToUInt16(b, pe + 6);
+                  ushort optSize = BitConverter.ToUInt16(b, pe + 20);
+                  int opt = pe + 24;
+                  ushort magic = BitConverter.ToUInt16(b, opt);
+                  bool isPe64 = magic == 0x20B;
+                  ulong imageBase = isPe64 ? BitConverter.ToUInt64(b, opt + 24) : BitConverter.ToUInt32(b, opt + 28);
+                  int ddOff = opt + (isPe64 ? 112 : 96);
+                  uint numDirs = BitConverter.ToUInt32(b, ddOff - 4);
+                  int secOff = opt + optSize;
+
+                  int RvaToOff(uint rva) {
+                      if (rva == 0) return -1;
+                      for (int i = 0; i < nsec; i++) {
+                          int s = secOff + i * 40;
+                          uint vs = BitConverter.ToUInt32(b, s + 8);
+                          uint va = BitConverter.ToUInt32(b, s + 12);
+                          uint rs = BitConverter.ToUInt32(b, s + 16);
+                          uint rp = BitConverter.ToUInt32(b, s + 20);
+                          uint span = Math.Max(vs, rs);
+                          if (rva >= va && rva < va + span) {
+                              int off = (int)(rp + (rva - va));
+                              return (off >= 0 && off < b.Length) ? off : -1;
+                          }
+                      }
+                      return -1;
+                  }
+
+                  string ReadCString(int off) {
+                      if (off < 0 || off >= b.Length) return string.Empty;
+                      int end = off;
+                      while (end < b.Length && b[end] != 0) end++;
+                      return Encoding.ASCII.GetString(b, off, end - off);
+                  }
+
+                  // Standard Import Directory (index 1)
+                  if (numDirs > 1) {
+                      uint impRva = BitConverter.ToUInt32(b, ddOff + 8);
+                      int off = RvaToOff(impRva);
+                      while (off >= 0 && off + 20 <= b.Length) {
+                          uint nameRva = BitConverter.ToUInt32(b, off + 12);
+                          if (nameRva == 0) break;
+                          var name = ReadCString(RvaToOff(nameRva));
+                          if (name.Length > 0) result.Add(name);
+                          off += 20;
+                      }
+                  }
+
+                  // Delay Import Directory (index 13)
+                  if (numDirs > 13) {
+                      uint delayRva = BitConverter.ToUInt32(b, ddOff + 13 * 8);
+                      int off = RvaToOff(delayRva);
+                      while (off >= 0 && off + 32 <= b.Length) {
+                          uint attrs = BitConverter.ToUInt32(b, off);
+                          uint dllName = BitConverter.ToUInt32(b, off + 4);
+                          if (dllName == 0) break;
+                          uint nameRva = (attrs & 1) != 0 ? dllName : (uint)(dllName - (uint)imageBase);
+                          var name = ReadCString(RvaToOff(nameRva));
+                          if (name.Length > 0) result.Add(name + " (delay)");
+                          off += 32;
+                      }
+                  }
+
+                  var list = new List<string>(result);
+                  list.Sort(StringComparer.OrdinalIgnoreCase);
+                  return list.ToArray();
+              }
+          }
+          '@
+          Add-Type -TypeDefinition $peCode
+
+          function Format-MB([int64]$bytes) { '{0:N2} MB' -f ($bytes / 1MB) }
+
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+          if (-not $sevenZip) { $sevenZip = 'C:\Program Files\7-Zip\7z.exe' }
+          if (-not (Test-Path -LiteralPath $sevenZip)) { throw "7z.exe not found at $sevenZip" }
+
+          # --- 1. Inspect publish/ BEFORE trimming ---
+          $beforeFiles = Get-ChildItem -LiteralPath $pubDir -File -Recurse
+          $beforeBytes = [int64](($beforeFiles | Measure-Object Length -Sum).Sum ?? 0)
+          $beforeCount = $beforeFiles.Count
+          $exeBytes = (Get-Item -LiteralPath $exe).Length
+
+          Write-Host "=== BEFORE TRIM: $beforeCount files, $(Format-MB $beforeBytes) ($beforeBytes bytes) ==="
+          Write-Host "Wintty.exe: $exeBytes bytes ($(Format-MB $exeBytes))"
+
+          Write-Host "`n--- Top 30 largest files BEFORE trim ---"
+          $beforeFiles | Sort-Object Length -Descending | Select-Object -First 30 | ForEach-Object {
+            $rel = [IO.Path]::GetRelativePath($pubDir, $_.FullName) -replace '\\', '/'
+            '{0,8:N2} MB | {1}' -f ($_.Length / 1MB), $rel
+          } | Write-Host
+
+          # --- 2. Optional: archive PDBs separately, then remove all *.pdb ---
+          $pdbFiles = @(Get-ChildItem -LiteralPath $pubDir -Filter '*.pdb' -File -Recurse)
+          $pdbBytes = [int64](($pdbFiles | Measure-Object Length -Sum).Sum ?? 0)
+          if ($env:UPLOAD_SYMBOLS -eq 'true' -and $pdbFiles.Count -gt 0) {
+            $symList = Join-Path $PWD 'pdb-list.txt'
+            $pdbFiles | ForEach-Object { [IO.Path]::GetRelativePath($pubDir, $_.FullName) } | Set-Content -LiteralPath $symList -Encoding UTF8
+            Push-Location $pubDir
+            try {
+              & $sevenZip a -t7z -mx=9 -ms=on (Join-Path $PWD.ProviderPath '..\wintty-win-x64-symbols.7z') "@$symList" | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "7z symbols archive failed: $LASTEXITCODE" }
+            } finally {
+              Pop-Location
+              Remove-Item -LiteralPath $symList -Force -ErrorAction SilentlyContinue
+            }
+          }
+          foreach ($f in $pdbFiles) { Remove-Item -LiteralPath $f.FullName -Force }
+          Write-Host "Removed $($pdbFiles.Count) *.pdb files: $(Format-MB $pdbBytes)"
+
+          # --- 3. Verify Wintty.exe does not import ghostty.dll, then remove native/ghostty.dll ---
+          $imports = [PeImportInspector]::GetImports($exe)
+          Write-Host "`n--- Wintty.exe PE imports ($($imports.Count)) ---"
+          Write-Host ($imports -join ', ')
+          if ($imports | Where-Object { $_ -imatch '^ghostty\.dll(\s|\z)' }) {
+            throw 'Refusing to remove native/ghostty.dll because Wintty.exe PE imports reference ghostty.dll!'
+          }
+          $nativeGhostty = Join-Path $pubDir 'native\ghostty.dll'
+          $nativeDllBytes = [int64]0
+          if (Test-Path -LiteralPath $nativeGhostty) {
+            $nativeDllBytes = (Get-Item -LiteralPath $nativeGhostty).Length
+            Remove-Item -LiteralPath $nativeGhostty -Force
+            Write-Host "Removed redundant native/ghostty.dll: $(Format-MB $nativeDllBytes)"
+          }
+          $nativeDir = Join-Path $pubDir 'native'
+          if ((Test-Path -LiteralPath $nativeDir) -and @(Get-ChildItem -LiteralPath $nativeDir -Force).Count -eq 0) {
+            Remove-Item -LiteralPath $nativeDir -Force
+          }
+
+          # --- 4. Prune unused locale directories (safe: strictly resource-only files, never win-*) ---
+          $removedLocaleDirs = 0
+          $removedLocaleBytes = [int64]0
+          if ($env:KEEP_ALL_LOCALES -ne 'true') {
+            $keepLocales = [System.Collections.Generic.HashSet[string]]::new(
+              [string[]]@('en', 'en-US', 'en-GB', 'zh-CN', 'zh-Hans', 'zh-TW', 'zh-Hant', 'zh-HK'),
+              [System.StringComparer]::OrdinalIgnoreCase
+            )
+            $localeRegex = '^(?!win-)(?:[a-z]{2,3}(?:-[a-z]{4}(?:-(?:[a-z]{2}|[0-9]{3}))?|-(?:[a-z]{2}|[0-9]{3}))|qps-[a-z0-9-]+)$'
+            foreach ($d in Get-ChildItem -LiteralPath $pubDir -Directory) {
+              if ($d.Name -inotmatch $localeRegex) { continue }
+              if ($keepLocales.Contains($d.Name)) { continue }
+              $dFiles = @(Get-ChildItem -LiteralPath $d.FullName -File -Recurse)
+              $nonResource = $dFiles | Where-Object {
+                $_.Extension -notin @('.mui', '.pri') -and -not $_.Name.EndsWith('.resources.dll', [StringComparison]::OrdinalIgnoreCase)
+              }
+              if ($nonResource) {
+                Write-Host "Skipping locale-like dir '$($d.Name)' because it contains non-resource files: $($nonResource[0].Name)"
+                continue
+              }
+              $removedLocaleBytes += [int64](($dFiles | Measure-Object Length -Sum).Sum ?? 0)
+              Remove-Item -LiteralPath $d.FullName -Recurse -Force
+              $removedLocaleDirs++
+            }
+            Write-Host "Removed $removedLocaleDirs unused locale dirs: $(Format-MB $removedLocaleBytes)"
+          }
+
+          # --- 5. Optional: remove dxcompiler.dll if ship_dxc == false ---
+          $dxcRemovedBytes = [int64]0
+          if ($env:SHIP_DXC -eq 'false') {
+            foreach ($rel in @('dxcompiler.dll', 'licenses\DirectXShaderCompiler-LICENSE-LLVM.txt', 'licenses\DirectXShaderCompiler-LICENSE-MS.txt')) {
+              $p = Join-Path $pubDir $rel
+              if (Test-Path -LiteralPath $p) {
+                $dxcRemovedBytes += (Get-Item -LiteralPath $p).Length
+                Remove-Item -LiteralPath $p -Force
+              }
+            }
+            Write-Host "Removed dxcompiler.dll (ship_dxc=false): $(Format-MB $dxcRemovedBytes)"
+          }
+
+          # --- 6. Verify required runtime files and run headless CLI smoke test ---
+          $required = @(
+            'Wintty.exe',
+            'Wintty.pri',
+            'conpty.dll',
+            'OpenConsole.exe',
+            'Microsoft.WindowsAppRuntime.Insights.Resource.dll',
+            'bin\wintty.exe',
+            'Assets\wintty.ico',
+            'share\terminfo\ghostty.terminfo',
+            'share\ghostty\shell-integration\powershell\ghostty.ps1'
+          )
+          if ($env:SHIP_DXC -ne 'false') { $required += 'dxcompiler.dll' }
+          foreach ($rel in $required) {
+            $p = Join-Path $pubDir $rel
+            if (-not (Test-Path -LiteralPath $p)) { throw "Required runtime file missing after trim: $rel" }
+          }
+
+          $smokeRoot = Join-Path $env:RUNNER_TEMP 'wintty-smoke'
+          New-Item -ItemType Directory -Path $smokeRoot -Force | Out-Null
+          $prevXdg = $env:XDG_CONFIG_HOME
+          $prevState = $env:WINTTY_STATE_BASE
+          try {
+            $env:XDG_CONFIG_HOME = Join-Path $smokeRoot 'config'
+            $env:WINTTY_STATE_BASE = Join-Path $smokeRoot 'state'
+            $verOut = & (Join-Path $pubDir 'bin\wintty.exe') +version 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "Smoke test 'bin\wintty.exe +version' failed (exit=$LASTEXITCODE): $verOut" }
+            $verText = ($verOut | Out-String).Trim()
+            if ([string]::IsNullOrWhiteSpace($verText)) { throw "Smoke test 'bin\wintty.exe +version' produced empty output" }
+            Write-Host "`n--- Smoke test: bin/wintty.exe +version ---"
+            Write-Host $verText
+          } finally {
+            $env:XDG_CONFIG_HOME = $prevXdg
+            $env:WINTTY_STATE_BASE = $prevState
+            Remove-Item -LiteralPath $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          if (Test-Path -LiteralPath (Join-Path $pubDir 'ghostty-crash.log')) {
+            throw 'Smoke test left ghostty-crash.log inside publish/'
+          }
+
+          # --- 7. Inspect publish/ AFTER trimming ---
+          $afterFiles = Get-ChildItem -LiteralPath $pubDir -File -Recurse
+          $afterBytes = [int64](($afterFiles | Measure-Object Length -Sum).Sum ?? 0)
+          $afterCount = $afterFiles.Count
+          Write-Host "`n=== AFTER TRIM: $afterCount files, $(Format-MB $afterBytes) ($afterBytes bytes) ==="
+
+          Write-Host "`n--- Top 35 largest remaining files ---"
+          $topAfter = $afterFiles | Sort-Object Length -Descending | Select-Object -First 35 | ForEach-Object {
+            $rel = [IO.Path]::GetRelativePath($pubDir, $_.FullName) -replace '\\', '/'
+            [PSCustomObject]@{ File = $rel; MB = [math]::Round($_.Length / 1MB, 2); Bytes = $_.Length }
+          }
+          $topAfter | ForEach-Object { '{0,8:N2} MB | {1}' -f $_.MB, $_.File } | Write-Host
+
+          Write-Host "`n--- Remaining size by top-level folder / extension ---"
+          $afterFiles | Group-Object {
+            $rel = [IO.Path]::GetRelativePath($pubDir, $_.FullName) -replace '\\', '/'
+            if ($rel -match '^([^/]+)/') { $Matches[1] + '/' } else { '[root] ' + $_.Extension.ToLowerInvariant() }
+          } | ForEach-Object {
+            [PSCustomObject]@{
+              Group = $_.Name
+              Files = $_.Count
+              Bytes = [int64](($_.Group | Measure-Object Length -Sum).Sum ?? 0)
+            }
+          } | Sort-Object Bytes -Descending | Select-Object -First 20 | ForEach-Object {
+            '{0,4} files | {1,8:N2} MB | {2}' -f $_.Files, ($_.Bytes / 1MB), $_.Group
+          } | Write-Host
+
+          # --- 8. Compress archives ---
+          $fmt = if ([string]::IsNullOrWhiteSpace($env:PACKAGE_FORMAT)) { 'both' } else { $env:PACKAGE_FORMAT }
+          $out7z = Join-Path $PWD 'wintty-win-x64.7z'
+          $outZip = Join-Path $PWD 'wintty-win-x64.zip'
+          Remove-Item -LiteralPath $out7z, $outZip -Force -ErrorAction SilentlyContinue
+
+          Push-Location $pubDir
+          try {
+            if ($fmt -eq 'both' -or $fmt -eq '7z') {
+              # 不强制 -m0=lzma2，让 7z 在 -mx=9 下对 PE/x64 可执行文件自动启用 BCJ2 + LZMA2
+              & $sevenZip a -t7z -mx=9 -ms=on -md=64m -mfb=64 $out7z . | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "7z (.7z) failed with exit code $LASTEXITCODE" }
+            }
+            if ($fmt -eq 'both' -or $fmt -eq 'zip') {
+              & $sevenZip a -tzip -mx=9 -mm=Deflate -mfb=128 -mpass=2 $outZip . | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "7z (.zip) failed with exit code $LASTEXITCODE" }
+            }
+          } finally {
+            Pop-Location
+          }
+
+          $size7z = if (Test-Path -LiteralPath $out7z) { (Get-Item -LiteralPath $out7z).Length } else { 0 }
+          $sizeZip = if (Test-Path -LiteralPath $outZip) { (Get-Item -LiteralPath $outZip).Length } else { 0 }
+          if ($size7z -gt 0) { Write-Host "wintty-win-x64.7z: $size7z bytes ($(Format-MB $size7z))" }
+          if ($sizeZip -gt 0) { Write-Host "wintty-win-x64.zip: $sizeZip bytes ($(Format-MB $sizeZip))" }
+
+          # --- 9. Write GitHub Actions Job Summary ---
+          $summary = @(
+            "## Wintty x64 Package Summary",
+            "",
+            "- Options: ``zig_optimize=$($env:ZIG_OPTIMIZE)``, ``aot_optimize=$($env:AOT_OPTIMIZE)``, ``ship_dxc=$($env:SHIP_DXC)``, ``enable_sentry=$($env:ENABLE_SENTRY)``, ``keep_all_locales=$($env:KEEP_ALL_LOCALES)``",
+            "- ``Wintty.exe``: **$(Format-MB $exeBytes)** ($exeBytes bytes)",
+            "- ``publish/`` before trim: **$beforeCount files, $(Format-MB $beforeBytes)**",
+            "- Removed ``*.pdb`` ($($pdbFiles.Count) files): **-$(Format-MB $pdbBytes)**",
+            "- Removed ``native/ghostty.dll``: **-$(Format-MB $nativeDllBytes)**",
+            "- Removed unused locale dirs ($removedLocaleDirs dirs): **-$(Format-MB $removedLocaleBytes)**",
+            "- Removed ``dxcompiler.dll``: **-$(Format-MB $dxcRemovedBytes)**",
+            "- ``publish/`` after trim: **$afterCount files, $(Format-MB $afterBytes)**"
+          )
+          if ($sizeZip -gt 0) { $summary += "- ``wintty-win-x64.zip``: **$(Format-MB $sizeZip)** ($sizeZip bytes)" }
+          if ($size7z -gt 0) { $summary += "- ``wintty-win-x64.7z``: **$(Format-MB $size7z)** ($size7z bytes)" }
+          $summary += ""
+          $summary += "### Top 20 remaining files"
+          $summary += "| Size (MB) | File |"
+          $summary += "|---:|---|"
+          foreach ($row in ($topAfter | Select-Object -First 20)) {
+            $summary += "| $($row.MB) | ``$($row.File)`` |"
+          }
+          $summary -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding UTF8 -Append
+
+      - name: Upload artifact (.7z)
+        if: ${{ inputs.package_format == '7z' || inputs.package_format == 'both' || inputs.package_format == '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: wintty-win-x64
-          path: wintty-win-x64.zip
+          path: wintty-win-x64.7z
+          archive: false
           if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload artifact (.zip)
+        if: ${{ inputs.package_format == 'zip' || inputs.package_format == 'both' || inputs.package_format == '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: wintty-win-x64.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload debug symbols (.7z)
+        if: ${{ inputs.upload_symbols }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: wintty-win-x64-symbols.7z
+          archive: false
+          if-no-files-found: warn
           retention-days: 30
