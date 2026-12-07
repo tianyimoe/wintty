@@ -1,0 +1,64 @@
+# 在 GitHub 托管的 Windows runner 上编译 Wintty，并把可执行文件打包成 zip 上传为 Actions 产物。
+#
+# 用法：Actions → build-wintty → Run workflow（可选择分支），跑完后在运行页面的
+# Artifacts 里下载 wintty-win-x64.zip，解压后运行 Wintty.exe。
+#
+# 构建链与 README 的 "Build from source" 相同，只是把 just 配方拆成了三条命令：
+#   1. zig build        → zig-out/lib/ghostty.dll、ghostty-static.lib 和 share/ 资源树
+#   2. dotnet publish   → 原生 Wintty.exe（Ghostty.csproj 里 PublishAot=true）
+#   3. 压缩 publish/    → wintty-win-x64.zip
+
+name: build-wintty
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Wintty x64 (NativeAOT)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # 不传 version：读取 build.zig.zon 的 minimum_zig_version
+      - name: Setup Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+
+      # 不传 version：安装根目录 global.json 锁定的 .NET SDK
+      - name: Setup .NET
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+
+      # 放在 Zig 编译之前：依赖或锁文件有问题时几分钟内就失败，不必等 Zig 编译完。
+      # 还原时不带 -r win-x64：RID 会传给 Ghostty.Core 和 IconGen，而它们的锁文件里没有
+      # RID 段，锁定模式下会 NU1004。所以按上游的做法，先无 RID 锁定还原，再 --no-restore 发布。
+      - name: Restore NuGet packages (locked)
+        run: dotnet restore windows/Ghostty.sln -p:Platform=x64 -p:RestoreLockedMode=true
+
+      # -Dcpu=baseline：产物不继承 runner 的 CPU 指令集，否则可能带上 AVX-512，在旧机器上崩溃。
+      - name: Build libghostty (ReleaseFast)
+        run: zig build -Dapp-runtime=none -Doptimize=ReleaseFast -Dcpu=baseline
+
+      - name: Publish Wintty (NativeAOT)
+        run: dotnet publish windows/Ghostty/Ghostty.csproj -c Release -r win-x64 -p:Platform=x64 --no-restore -o publish
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD 'publish/Wintty.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { throw 'publish/Wintty.exe not found' }
+          "Wintty.exe: $((Get-Item -LiteralPath $exe).Length) bytes"
+          Compress-Archive -Path 'publish/*' -DestinationPath 'wintty-win-x64.zip'
+          "wintty-win-x64.zip: $((Get-Item -LiteralPath 'wintty-win-x64.zip').Length) bytes"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wintty-win-x64
+          path: wintty-win-x64.zip
+          if-no-files-found: error
+          retention-days: 30
